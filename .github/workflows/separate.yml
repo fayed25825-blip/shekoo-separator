@@ -1,0 +1,111 @@
+name: separate
+run-name: separate ${{ github.event.release.tag_name }}
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "release tag to process"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  separate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Configure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          JOB="${{ github.event.release.tag_name }}"
+          if [ -z "$JOB" ]; then JOB="${{ inputs.job }}"; fi
+          echo "JOB=$JOB" >> "$GITHUB_ENV"
+          BODY=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$JOB" --jq '.body' || true)
+          printf '%s' "$BODY" > /tmp/body.json
+          MODEL=$(python3 -c "import json;d=json.load(open('/tmp/body.json'));print(d.get('model') or 'UVR-MDX-NET-Inst_HQ_5.onnx')" 2>/dev/null || echo 'UVR-MDX-NET-Inst_HQ_5.onnx')
+          FMT=$(python3 -c "import json;d=json.load(open('/tmp/body.json'));print(d.get('fmt') or 'MP3')" 2>/dev/null || echo 'MP3')
+          echo "MODEL=$MODEL" >> "$GITHUB_ENV"
+          echo "FMT=$FMT" >> "$GITHUB_ENV"
+          echo "job=$JOB model=$MODEL fmt=$FMT"
+          gh release edit "$JOB" --repo "$GITHUB_REPOSITORY" --notes '{"status":"running"}'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-v1
+
+      - name: Cache models
+        uses: actions/cache@v4
+        with:
+          path: models
+          key: models-${{ env.MODEL }}-v1
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install "audio-separator[cpu]"
+
+      - name: Download input
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p in out final
+          gh release download "$JOB" --repo "$GITHUB_REPOSITORY" --pattern 'input.*' --dir in
+          ls -l in
+          python3 -c "import sys;print('input ok')"
+
+      - name: Model list (diagnostic)
+        run: |
+          audio-separator -l --list_filter=vocals --list_limit=15 2>&1 | tail -20 || true
+
+      - name: Separate
+        run: |
+          set -e
+          SRC="in/$(ls in | head -1)"
+          echo "separating $SRC with $MODEL as $FMT"
+          time audio-separator "$SRC" \
+            --model_filename "$MODEL" \
+            --model_file_dir models \
+            --output_dir out \
+            --output_format "$FMT" \
+            || {
+              echo "chosen model failed, retrying with package default model"
+              time audio-separator "$SRC" \
+                --model_file_dir models \
+                --output_dir out \
+                --output_format "$FMT"
+            }
+          ls -l out
+          for f in out/*; do
+            b=$(basename "$f"); lb=$(echo "$b" | tr 'A-Z' 'a-z')
+            case "$lb" in
+              *instrumental*|*no_vocals*) cp "$f" "final/instrumental.${f##*.}" ;;
+              *vocals*) cp "$f" "final/vocals.${f##*.}" ;;
+            esac
+          done
+          ls -l final
+          test -f final/vocals.* && test -f final/instrumental.*
+
+      - name: Publish stems
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "$JOB" final/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$JOB" --repo "$GITHUB_REPOSITORY" --notes '{"status":"done"}'
+
+      - name: Mark error
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release edit "$JOB" --repo "$GITHUB_REPOSITORY" --notes '{"status":"error","message":"separation failed, see run logs"}'
